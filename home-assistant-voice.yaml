@@ -179,6 +179,11 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Global variable tracking if TTS has already been routed to an external HA media player for the current pipeline run
+  - id: tts_sent_to_external
+    type: bool
+    restore_value: no
+    initial_value: 'false'
 
 switch:
   # This is the master mute switch. It is exposed to Home Assistant. The user can only turn it on and off if the hardware switch is off. (The hardware switch overrides the software one)
@@ -1458,6 +1463,37 @@ script:
           }
           id(is_timer_active) = output;
 
+  # Script to route TTS audio to an external Home Assistant media player.
+  # Called from on_intent_progress (streaming TTS) and on_tts_end (non-streaming TTS).
+  # Uses tts_sent_to_external flag to prevent double-routing.
+  - id: route_tts_to_ha_media_player
+    parameters:
+      tts_url: string
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(assistant_audio_output).state == "Home Assistant media player"
+                && !id(ha_media_player_entity).state.empty()
+                && !id(tts_sent_to_external);
+          then:
+            - lambda: id(tts_sent_to_external) = true;
+            # Stop the local media player announcement since audio is being routed externally
+            - media_player.stop:
+                id: external_media_player
+                announcement: true
+            # Play on the target Home Assistant media player
+            - homeassistant.service:
+                service: media_player.play_media
+                data:
+                  media_content_type: music
+                data_template:
+                  entity_id: "{{ entity_id }}"
+                  media_content_id: "{{ tts_url }}"
+                variables:
+                  entity_id: !lambda 'return id(ha_media_player_entity).state;'
+                  tts_url: !lambda 'return tts_url;'
+
   # Script used activate the stop word if the TTS step is long.
   # Why is this wrapped on a script?
   #   Becasue we want to stop the sequence if the TTS step is faster than that.
@@ -1772,7 +1808,31 @@ micro_wake_word:
                             - voice_assistant.start:
                                 wake_word: !lambda return wake_word;
 
+text:
+  - platform: template
+    id: ha_media_player_entity
+    name: "Media player entity"
+    icon: "mdi:cast-audio"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    mode: text
+    min_length: 0
+    max_length: 255
+
 select:
+  - platform: template
+    name: "Assistant audio output"
+    id: assistant_audio_output
+    icon: "mdi:speaker"
+    entity_category: config
+    optimistic: true
+    initial_option: "Built-in speaker"
+    restore_value: true
+    options:
+      - "Built-in speaker"
+      - "Home Assistant media player"
   - platform: template
     name: "Wake word sensitivity"
     optimistic: true
@@ -1869,6 +1929,10 @@ voice_assistant:
           - script.execute: control_leds
           # Start a script that would potentially enable the stop word if the response is longer than a second
           - script.execute: activate_stop_word_once
+          # Route to external HA media player if configured
+          - script.execute:
+              id: route_tts_to_ha_media_player
+              tts_url: !lambda 'return x;'
   on_tts_start:
     - if:
         condition:
@@ -1879,11 +1943,18 @@ voice_assistant:
           - script.execute: control_leds
           # Start a script that would potentially enable the stop word if the response is longer than a second
           - script.execute: activate_stop_word_once
+  # When the TTS URL is received (non-streaming): route to external HA media player if configured
+  on_tts_end:
+    - script.execute:
+        id: route_tts_to_ha_media_player
+        tts_url: !lambda 'return x;'
   # When the voice assistant ends ...
   on_end:
     - wait_until:
         not:
           voice_assistant.is_running:
+    # Reset the external TTS routing flag
+    - lambda: id(tts_sent_to_external) = false;
     # Stop ducking audio.
     - mixer_speaker.apply_ducking:
         id: media_mixing_input
